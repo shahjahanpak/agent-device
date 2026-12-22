@@ -1,4 +1,4 @@
-# Temporary, fork only: the checks that check:affected did not reach, and the one unit test it stopped on, on the base.
+# Temporary, fork only: every check on the final fix commit of callstack/agent-device#5792.
 name: Text entry proof
 
 on:
@@ -9,15 +9,39 @@ permissions:
   contents: read
 
 jobs:
+  affected:
+    name: check:affected on the fix commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      BASE_SHA: 9394a5f2dff4373b575cf5d301182ff2108c49cf
+      HEAD_SHA: ac964c151a4a7ab8fb1763533892f834a45bd096
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          ref: ac964c151a4a7ab8fb1763533892f834a45bd096
+      - name: Point origin/main at the project's main, not the fork's stale copy
+        run: |
+          git fetch https://github.com/callstack/agent-device.git +refs/heads/main:refs/remotes/origin/main
+          test "$(git merge-base origin/main HEAD)" = "$BASE_SHA"
+      - uses: ./.github/actions/setup-node-pnpm
+      - run: pnpm check:affected --run --base "$BASE_SHA" --head "$HEAD_SHA"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: check-affected
+          include-hidden-files: true
+          path: .tmp/validation
   rest:
-    name: remaining checks on the fix commit
+    name: checks after the unit suite
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0
-          ref: 867eb2bf696059ea5a8708e5dc868e463d1b235f
+          ref: ac964c151a4a7ab8fb1763533892f834a45bd096
       - uses: ./.github/actions/setup-node-pnpm
       - run: pnpm check:command-docs
       - run: pnpm check:doc-links
@@ -28,13 +52,132 @@ jobs:
         if: always()
       - run: pnpm check:packaged-runner-swift
         if: always()
-  upload-test-base:
-    name: upload deadline test on the base
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+  append-tests:
+    name: append tests x5, and without the wait
+    runs-on: macos-26-intel
+    timeout-minutes: 150
+    env:
+      IOS_RUNTIME_VERSION: '26.2'
+      AGENT_DEVICE_XCUITEST_ARCHS: x86_64
+      AGENT_DEVICE_XCUITEST_INCLUDE_UNIT_TESTS: '1'
+      SRC: apple/runner/AgentDeviceRunner/AgentDeviceRunnerUITests
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: 9394a5f2dff4373b575cf5d301182ff2108c49cf
+          fetch-depth: 0
       - uses: ./.github/actions/setup-node-pnpm
-      - run: pnpm exec vitest run --project unit-core packages/daemon/src/server/__tests__/upload-http-deadline.test.ts
+      - name: Build the fix
+        uses: ./.github/actions/setup-apple-runner-build
+        with:
+          derived-path: ${{ github.workspace }}/.tmp/derived-fix
+          cache-key-prefix: proof-late-fix
+          gate: swift-runner-ios
+          xcuitest-platform: ios
+          xcuitest-destination: generic/platform=iOS Simulator
+      - name: Remove only the wait
+        run: |
+          python3 - "$SRC/RunnerTests+TextTyping.swift" <<'PY'
+          import sys
+          p = sys.argv[1]
+          t = open(p).read()
+          line = '    while expectedText?.isEmpty == false, observedText == "", Date() < echoDeadline {'
+          assert t.count(line) == 1
+          open(p, 'w').write(t.replace(line, '    while echoDeadline < Date.distantPast {'))
+          PY
+          git diff
+      - name: Build without the wait
+        uses: ./.github/actions/setup-apple-runner-build
+        with:
+          derived-path: ${{ github.workspace }}/.tmp/derived-nowait
+          cache-key-prefix: proof-late-nowait
+          gate: swift-runner-ios
+          xcuitest-platform: ios
+          xcuitest-destination: generic/platform=iOS Simulator
+      - id: sim
+        uses: ./.github/actions/boot-ios-test-simulator
+        with:
+          runtime-version: ${{ env.IOS_RUNTIME_VERSION }}
+          boot-timeout-seconds: '600'
+      - name: Run both builds
+        env:
+          UDID: ${{ steps.sim.outputs.simulator-udid }}
+        run: |
+          set +e
+          mkdir -p .tmp/proof
+          T=AgentDeviceRunnerUITests/RunnerTests
+          for source in nowait fix; do
+            XCTESTRUN="$(find ".tmp/derived-$source/Build/Products" -maxdepth 1 -name '*.xctestrun' -print -quit)"
+            test -n "$XCTESTRUN" || exit 1
+            ONLY=("-only-testing:$T/testAppendVerifiesTextThatShowsAfterAnEmptyFirstRead")
+            test "$source" = fix && ONLY=(
+              "-only-testing:$T/testAppendReportsUnconfirmedWhenAutoSubmitClearsTheField"
+              "-only-testing:$T/testAppendWithSubmitKeyReportsUnconfirmedWhenPrefilledFieldClearsToPlaceholder"
+              "-only-testing:$T/testAppendRepairsNonemptyDroppedCharacterReadBack"
+              "-only-testing:$T/testAppendVerifiesTextThatShowsAfterAnEmptyFirstRead"
+              "-only-testing:$T/testOverBudgetTypeWithoutResolvableElementTypesApplicationWide"
+              "-only-testing:$T/testFillIntoMaskedTextFieldIsUnverifiedRatherThanAMismatch"
+            )
+            xcodebuild test-without-building -xctestrun "$XCTESTRUN" \
+              -destination "platform=iOS Simulator,id=$UDID" -test-iterations 5 "${ONLY[@]}" \
+              > ".tmp/proof/$source.log" 2>&1
+            echo "===== $source, exit $?"
+            grep -E "error: |Test Case .*(passed|failed|skipped)|Executed .* tests" ".tmp/proof/$source.log" | cut -c1-400
+          done
+          exit 0
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: append-tests
+          include-hidden-files: true
+          path: .tmp/proof/*.log
+  text-tests:
+    name: every text entry test on the fix
+    runs-on: macos-26-intel
+    timeout-minutes: 150
+    env:
+      IOS_RUNTIME_VERSION: '26.2'
+      AGENT_DEVICE_XCUITEST_ARCHS: x86_64
+      AGENT_DEVICE_XCUITEST_INCLUDE_UNIT_TESTS: '1'
+      SRC: apple/runner/AgentDeviceRunner/AgentDeviceRunnerUITests
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-node-pnpm
+      - name: Build the fix
+        uses: ./.github/actions/setup-apple-runner-build
+        with:
+          derived-path: ${{ github.workspace }}/.tmp/derived-fix
+          cache-key-prefix: proof-late-fix
+          gate: swift-runner-ios
+          xcuitest-platform: ios
+          xcuitest-destination: generic/platform=iOS Simulator
+      - id: sim
+        uses: ./.github/actions/boot-ios-test-simulator
+        with:
+          runtime-version: ${{ env.IOS_RUNTIME_VERSION }}
+          boot-timeout-seconds: '600'
+      - name: Run every test in the text entry test files
+        env:
+          UDID: ${{ steps.sim.outputs.simulator-udid }}
+        run: |
+          set +e
+          mkdir -p .tmp/proof
+          XCTESTRUN="$(find .tmp/derived-fix/Build/Products -maxdepth 1 -name '*.xctestrun' -print -quit)"
+          test -n "$XCTESTRUN" || exit 1
+          ARGS=()
+          while read -r name; do
+            ARGS+=("-only-testing:AgentDeviceRunnerUITests/RunnerTests/$name")
+          done < <(grep -hoE "func test[A-Za-z0-9_]+" "$SRC"/UnitTests/RunnerTests+*Text*Tests.swift | sed 's/func //' | sort -u)
+          echo "selected ${#ARGS[@]} tests"
+          xcodebuild test-without-building -xctestrun "$XCTESTRUN" \
+            -destination "platform=iOS Simulator,id=$UDID" "${ARGS[@]}" > .tmp/proof/text.log 2>&1
+          RC=$?
+          grep -E "error: |Test Case .*(passed|failed|skipped)|Executed .* tests" .tmp/proof/text.log | cut -c1-400
+          exit $RC
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: text-tests-final
+          include-hidden-files: true
+          path: .tmp/proof/*.log
