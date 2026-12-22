@@ -1,4 +1,4 @@
-# Temporary, fork only: proves the text entry fix for callstack/agent-device#5792 red, then green.
+# Temporary, fork only: the repo's own pre-PR validation for the fix commit of callstack/agent-device#5792.
 name: Text entry proof
 
 on:
@@ -9,155 +9,17 @@ permissions:
   contents: read
 
 jobs:
-  quick:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-      - uses: ./.github/actions/setup-node-pnpm
-      - run: pnpm check:quick
-      - run: pnpm format:check
-      - run: pnpm check:xctest-selection
-
-  red-green:
-    name: red-green / ${{ matrix.arch }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { runner: macos-26-intel, arch: x86_64 }
-    env:
-      BASE_SHA: 9394a5f2dff4373b575cf5d301182ff2108c49cf
-      IOS_RUNTIME_VERSION: '26.2'
-      AGENT_DEVICE_XCUITEST_ARCHS: ${{ matrix.arch }}
-      AGENT_DEVICE_XCUITEST_INCLUDE_UNIT_TESTS: '1'
-      SRC: apple/runner/AgentDeviceRunner/AgentDeviceRunnerUITests
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          fetch-depth: 0
-      - uses: ./.github/actions/setup-node-pnpm
-      - name: Build the fixed source
-        uses: ./.github/actions/setup-apple-runner-build
-        with:
-          derived-path: ${{ github.workspace }}/.tmp/derived-fix
-          cache-key-prefix: proof-fix
-          gate: swift-runner-ios
-          xcuitest-platform: ios
-          xcuitest-destination: generic/platform=iOS Simulator
-      - name: Put the unfixed text entry source back, keep the tests
-        run: |
-          set -euo pipefail
-          git checkout "$BASE_SHA" -- "$SRC/RunnerTests+TextEntry.swift" "$SRC/RunnerTests+TextTyping.swift"
-          git diff --cached --stat
-      - name: Build the unfixed source
-        uses: ./.github/actions/setup-apple-runner-build
-        with:
-          derived-path: ${{ github.workspace }}/.tmp/derived-base
-          cache-key-prefix: proof-base
-          gate: swift-runner-ios
-          xcuitest-platform: ios
-          xcuitest-destination: generic/platform=iOS Simulator
-      - id: sim
-        uses: ./.github/actions/boot-ios-test-simulator
-        with:
-          runtime-version: ${{ env.IOS_RUNTIME_VERSION }}
-          boot-timeout-seconds: '600'
-      - name: Run the new tests on both sources
-        env:
-          UDID: ${{ steps.sim.outputs.simulator-udid }}
-        run: |
-          set +e # the unfixed source must fail, and the fixed one still has to run
-          mkdir -p .tmp/proof
-          xcodebuild -version
-          T=AgentDeviceRunnerUITests/RunnerTests
-          for source in base fix; do
-            XCTESTRUN="$(find ".tmp/derived-$source/Build/Products" -maxdepth 1 -name '*.xctestrun' -print -quit)"
-            test -n "$XCTESTRUN" || exit 1
-            xcodebuild test-without-building -xctestrun "$XCTESTRUN" \
-              -destination "platform=iOS Simulator,id=$UDID" -test-iterations 5 \
-              "-only-testing:$T/testAppendReportsUnconfirmedWhenAutoSubmitClearsTheField" \
-              "-only-testing:$T/testAppendWithSubmitKeyReportsUnconfirmedWhenPrefilledFieldClearsToPlaceholder" \
-              "-only-testing:$T/testAppendRepairsNonemptyDroppedCharacterReadBack" \
-              -resultBundlePath ".tmp/proof/$source.xcresult" > ".tmp/proof/$source.log" 2>&1
-            echo "$?" > ".tmp/proof/$source.exit"
-          done
-      - name: Verdict
-        if: always()
-        run: |
-          set +e
-          for source in base fix; do
-            echo "===== $source, xcodebuild exit $(cat .tmp/proof/$source.exit)"
-            grep -E "error: |REPAIR_TEXT_ENTRY|Test Case .*(passed|failed|skipped)|Executed .* tests" ".tmp/proof/$source.log" | sed 's#/Users/runner/.*UnitTests/##'
-          done
-          test "$(cat .tmp/proof/base.exit)" != 0 || { echo "The unfixed source passed: the tests prove nothing"; exit 1; }
-          test "$(cat .tmp/proof/fix.exit)" = 0 || exit 1
-          test "$(grep -cE "Test Case .* passed" .tmp/proof/fix.log)" = 15
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
-        with:
-          name: red-green-${{ matrix.arch }}
-          include-hidden-files: true
-          path: .tmp/proof/*.log
-
-  text-tests:
-    name: existing text tests / ${{ matrix.source }}
+  affected:
+    name: check:affected on the fix commit
     runs-on: macos-26-intel
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        source: [base, fix]
+    timeout-minutes: 180
     env:
       BASE_SHA: 9394a5f2dff4373b575cf5d301182ff2108c49cf
-      IOS_RUNTIME_VERSION: '26.2'
-      AGENT_DEVICE_XCUITEST_ARCHS: x86_64
-      AGENT_DEVICE_XCUITEST_INCLUDE_UNIT_TESTS: '1'
-      SRC: apple/runner/AgentDeviceRunner/AgentDeviceRunnerUITests
+      HEAD_SHA: f8487a696bf2c56f5bbad4d954f5d2024f07592e
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0
-      - name: Go back to the base source, app and tests
-        if: matrix.source == 'base'
-        run: git checkout "$BASE_SHA" -- apple/runner
+          ref: f8487a696bf2c56f5bbad4d954f5d2024f07592e
       - uses: ./.github/actions/setup-node-pnpm
-      - uses: ./.github/actions/setup-apple-runner-build
-        with:
-          derived-path: ${{ github.workspace }}/.tmp/derived
-          cache-key-prefix: proof-text-${{ matrix.source }}
-          gate: swift-runner-ios
-          xcuitest-platform: ios
-          xcuitest-destination: generic/platform=iOS Simulator
-      - id: sim
-        uses: ./.github/actions/boot-ios-test-simulator
-        with:
-          runtime-version: ${{ env.IOS_RUNTIME_VERSION }}
-          boot-timeout-seconds: '600'
-      - name: Run every test in the text entry test files
-        env:
-          UDID: ${{ steps.sim.outputs.simulator-udid }}
-        run: |
-          set +e
-          mkdir -p .tmp/proof
-          XCTESTRUN="$(find .tmp/derived/Build/Products -maxdepth 1 -name '*.xctestrun' -print -quit)"
-          test -n "$XCTESTRUN" || exit 1
-          ARGS=()
-          while read -r name; do
-            ARGS+=("-only-testing:AgentDeviceRunnerUITests/RunnerTests/$name")
-          done < <(grep -hoE "func test[A-Za-z0-9_]+" "$SRC"/UnitTests/RunnerTests+*Text*Tests.swift | sed 's/func //' | sort -u)
-          echo "selected ${#ARGS[@]} tests"
-          xcodebuild test-without-building -xctestrun "$XCTESTRUN" \
-            -destination "platform=iOS Simulator,id=$UDID" "${ARGS[@]}" \
-            -resultBundlePath .tmp/proof/text.xcresult > .tmp/proof/text.log 2>&1
-          RC=$?
-          grep -E "error: |Test Case .*(passed|failed|skipped)|Executed .* tests" .tmp/proof/text.log | sed 's#/Users/runner/.*UnitTests/##'
-          exit $RC
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
-        with:
-          name: text-tests-${{ matrix.source }}
-          include-hidden-files: true
-          path: .tmp/proof/*.log
+      - run: pnpm check:affected --run --base "$BASE_SHA" --head "$HEAD_SHA"
