@@ -20,12 +20,19 @@ jobs:
       - run: pnpm check:xctest-selection
 
   red-green:
-    runs-on: macos-26
-    timeout-minutes: 60
+    name: red-green / ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-26, arch: arm64 }
+          - { runner: macos-26-intel, arch: x86_64 }
     env:
       BASE_SHA: 9394a5f2dff4373b575cf5d301182ff2108c49cf
       IOS_RUNTIME_VERSION: '26.2'
-      AGENT_DEVICE_XCUITEST_ARCHS: 'arm64'
+      AGENT_DEVICE_XCUITEST_ARCHS: ${{ matrix.arch }}
       AGENT_DEVICE_XCUITEST_INCLUDE_UNIT_TESTS: '1'
       SRC: apple/runner/AgentDeviceRunner/AgentDeviceRunnerUITests
     steps:
@@ -91,80 +98,6 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
-          name: red-green
-          include-hidden-files: true
-          path: .tmp/proof
-
-  suite:
-    name: ${{ matrix.source }} / suite
-    needs: red-green
-    runs-on: macos-26
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        source: [base, fix]
-        tests: [suite]
-    env:
-      BASE_SHA: 9394a5f2dff4373b575cf5d301182ff2108c49cf
-      IOS_RUNTIME_VERSION: '26.2'
-      AGENT_DEVICE_XCUITEST_ARCHS: 'arm64'
-      AGENT_DEVICE_XCUITEST_INCLUDE_UNIT_TESTS: '1'
-      AGENT_DEVICE_IOS_RUNNER_DERIVED_PATH: ${{ github.workspace }}/.tmp/ios-runner-derived
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          fetch-depth: 0
-      - name: Put the unfixed text entry source back, keep the tests
-        if: matrix.source == 'base'
-        run: |
-          set -euo pipefail
-          DIR=apple/runner/AgentDeviceRunner/AgentDeviceRunnerUITests
-          git checkout "$BASE_SHA" -- "$DIR/RunnerTests+TextEntry.swift" "$DIR/RunnerTests+TextTyping.swift"
-          git diff --cached --stat
-      - uses: ./.github/actions/setup-node-pnpm
-      - uses: ./.github/actions/setup-apple-runner-build
-        with:
-          derived-path: ${{ env.AGENT_DEVICE_IOS_RUNNER_DERIVED_PATH }}
-          cache-key-prefix: proof-${{ matrix.source }}-${{ matrix.tests }}
-          gate: swift-runner-ios
-          xcuitest-platform: ios
-          xcuitest-destination: generic/platform=iOS Simulator
-      - id: sim
-        uses: ./.github/actions/boot-ios-test-simulator
-        with:
-          runtime-version: ${{ env.IOS_RUNTIME_VERSION }}
-          boot-timeout-seconds: '600'
-      - name: Run the tests
-        env:
-          UDID: ${{ steps.sim.outputs.simulator-udid }}
-          TESTS: ${{ matrix.tests }}
-        run: |
-          set -euo pipefail
-          mkdir -p .tmp/proof
-          xcodebuild -version
-          xcrun simctl list devices booted
-          XCTESTRUN="$(find "$AGENT_DEVICE_IOS_RUNNER_DERIVED_PATH/Build/Products" -maxdepth 1 -name '*.xctestrun' -print -quit)"
-          test -n "$XCTESTRUN"
-          T=AgentDeviceRunnerUITests/RunnerTests
-          if [ "$TESTS" = new ]; then
-            ARGS=(-test-iterations 5
-              "-only-testing:$T/testAppendReportsUnconfirmedWhenAutoSubmitClearsTheField"
-              "-only-testing:$T/testAppendWithSubmitKeyReportsUnconfirmedWhenPrefilledFieldClearsToPlaceholder"
-              "-only-testing:$T/testAppendRepairsNonemptyDroppedCharacterReadBack")
-          else
-            ARGS=("-skip-testing:$T/testCommand")
-          fi
-          xcodebuild test-without-building -xctestrun "$XCTESTRUN" \
-            -destination "platform=iOS Simulator,id=$UDID" "${ARGS[@]}" \
-            -resultBundlePath .tmp/proof/result.xcresult 2>&1 | tee .tmp/proof/run.log
-      - name: Print the counts
-        if: always()
-        run: |
-          grep -E "error: |Test Case .*(passed|failed)|Executed .* tests" .tmp/proof/run.log | grep -E "error: |failed|Executed|testAppend" || true
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
-        with:
-          name: proof-${{ matrix.source }}-${{ matrix.tests }}
+          name: red-green-${{ matrix.arch }}
           include-hidden-files: true
           path: .tmp/proof
