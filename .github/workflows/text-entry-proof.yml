@@ -1,4 +1,4 @@
-# Temporary, fork only: the repo's own pre-PR validation for the fix commit of callstack/agent-device#5792.
+# Temporary, fork only: three existing fill tests on the base and on the fix, alternating on one simulator.
 name: Text entry proof
 
 on:
@@ -9,49 +9,41 @@ permissions:
   contents: read
 
 jobs:
-  affected:
-    name: check:affected on the fix commit
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    env:
-      BASE_SHA: 9394a5f2dff4373b575cf5d301182ff2108c49cf
-      HEAD_SHA: 867eb2bf696059ea5a8708e5dc868e463d1b235f
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          fetch-depth: 0
-          ref: 867eb2bf696059ea5a8708e5dc868e463d1b235f
-      - name: Point origin/main at the project's main, not the fork's stale copy
-        run: |
-          git fetch https://github.com/callstack/agent-device.git +refs/heads/main:refs/remotes/origin/main
-          test "$(git merge-base origin/main HEAD)" = "$BASE_SHA"
-      - uses: ./.github/actions/setup-node-pnpm
-      - run: pnpm check:affected --run --base "$BASE_SHA" --head "$HEAD_SHA"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
-        with:
-          name: check-affected
-          include-hidden-files: true
-          path: .tmp/validation
-  changed-tests:
-    name: changed tests x3
+  alternate:
+    name: base and fix on one simulator / ${{ matrix.shard }}
     runs-on: macos-26-intel
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     env:
       BASE_SHA: 9394a5f2dff4373b575cf5d301182ff2108c49cf
       IOS_RUNTIME_VERSION: '26.2'
       AGENT_DEVICE_XCUITEST_ARCHS: x86_64
       AGENT_DEVICE_XCUITEST_INCLUDE_UNIT_TESTS: '1'
-      SRC: apple/runner/AgentDeviceRunner/AgentDeviceRunnerUITests
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0
       - uses: ./.github/actions/setup-node-pnpm
-      - uses: ./.github/actions/setup-apple-runner-build
+      - name: Build the fix
+        uses: ./.github/actions/setup-apple-runner-build
         with:
-          derived-path: ${{ github.workspace }}/.tmp/derived
-          cache-key-prefix: proof-text-fix
+          derived-path: ${{ github.workspace }}/.tmp/derived-fix
+          cache-key-prefix: proof-alt-fix
+          gate: swift-runner-ios
+          xcuitest-platform: ios
+          xcuitest-destination: generic/platform=iOS Simulator
+      - name: Go back to the base source, app and tests
+        run: |
+          git checkout "$BASE_SHA" -- apple/runner
+          git diff --quiet "$BASE_SHA" -- apple/runner
+      - name: Build the base
+        uses: ./.github/actions/setup-apple-runner-build
+        with:
+          derived-path: ${{ github.workspace }}/.tmp/derived-base
+          cache-key-prefix: proof-alt-base
           gate: swift-runner-ios
           xcuitest-platform: ios
           xcuitest-destination: generic/platform=iOS Simulator
@@ -60,33 +52,32 @@ jobs:
         with:
           runtime-version: ${{ env.IOS_RUNTIME_VERSION }}
           boot-timeout-seconds: '600'
-      - name: Run the added tests and the two that now share the launch helper
+      - name: Alternate the two builds
         env:
           UDID: ${{ steps.sim.outputs.simulator-udid }}
         run: |
           set +e
           mkdir -p .tmp/proof
-          XCTESTRUN="$(find .tmp/derived/Build/Products -maxdepth 1 -name '*.xctestrun' -print -quit)"
-          test -n "$XCTESTRUN" || exit 1
-          ARGS=()
-          for name in \
-            testAppendReportsUnconfirmedWhenAutoSubmitClearsTheField \
-            testAppendWithSubmitKeyReportsUnconfirmedWhenPrefilledFieldClearsToPlaceholder \
-            testAppendRepairsNonemptyDroppedCharacterReadBack \
-            testOverBudgetTypeWithoutResolvableElementTypesApplicationWide \
-            testFillIntoMaskedTextFieldIsUnverifiedRatherThanAMismatch; do
-            ARGS+=("-only-testing:AgentDeviceRunnerUITests/RunnerTests/$name")
+          T=AgentDeviceRunnerUITests/RunnerTests
+          for round in 1 2 3; do
+            for source in base fix; do
+              XCTESTRUN="$(find ".tmp/derived-$source/Build/Products" -maxdepth 1 -name '*.xctestrun' -print -quit)"
+              test -n "$XCTESTRUN" || exit 1
+              LOG=".tmp/proof/$source-$round.log"
+              xcodebuild test-without-building -xctestrun "$XCTESTRUN" \
+                -destination "platform=iOS Simulator,id=$UDID" -test-iterations 2 \
+                "-only-testing:$T/testRefillOfAMaskedFieldClearsTextThatReadsLikeItsBulletPlaceholder" \
+                "-only-testing:$T/testCoordinateFillOnADenseTextScreenTypesIntoTheFieldAtItsPoint" \
+                "-only-testing:$T/testFillAtAPointAPopoverCoversTypesIntoThePopoverFieldNotTheFieldUnderIt" \
+                > "$LOG" 2>&1
+              echo "===== $source round $round, exit $?"
+              grep -E "error: |TEXT_ENTRY_CLEAR|Test Case .*(passed|failed|skipped)|Executed .* tests" "$LOG" | cut -c1-300
+            done
           done
-          echo "selected ${#ARGS[@]} tests"
-          xcodebuild test-without-building -xctestrun "$XCTESTRUN" \
-            -destination "platform=iOS Simulator,id=$UDID" "${ARGS[@]}" -test-iterations 3 \
-            -resultBundlePath .tmp/proof/text.xcresult > .tmp/proof/text.log 2>&1
-          RC=$?
-          grep -E "error: |Test Case .*(passed|failed|skipped)|Executed .* tests" .tmp/proof/text.log | sed 's#/Users/runner/.*UnitTests/##'
-          exit $RC
+          exit 0
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
-          name: changed-tests
+          name: alternate-${{ matrix.shard }}
           include-hidden-files: true
           path: .tmp/proof/*.log
