@@ -19,15 +19,92 @@ jobs:
       - run: pnpm format:check
       - run: pnpm check:xctest-selection
 
-  ios:
-    name: ${{ matrix.source }} / ${{ matrix.tests }}
+  red-green:
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      BASE_SHA: 9394a5f2dff4373b575cf5d301182ff2108c49cf
+      IOS_RUNTIME_VERSION: '26.2'
+      AGENT_DEVICE_XCUITEST_ARCHS: 'arm64'
+      AGENT_DEVICE_XCUITEST_INCLUDE_UNIT_TESTS: '1'
+      SRC: apple/runner/AgentDeviceRunner/AgentDeviceRunnerUITests
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-node-pnpm
+      - name: Build the fixed source
+        uses: ./.github/actions/setup-apple-runner-build
+        with:
+          derived-path: ${{ github.workspace }}/.tmp/derived-fix
+          cache-key-prefix: proof-fix
+          gate: swift-runner-ios
+          xcuitest-platform: ios
+          xcuitest-destination: generic/platform=iOS Simulator
+      - name: Put the unfixed text entry source back, keep the tests
+        run: |
+          set -euo pipefail
+          git checkout "$BASE_SHA" -- "$SRC/RunnerTests+TextEntry.swift" "$SRC/RunnerTests+TextTyping.swift"
+          git diff --cached --stat
+      - name: Build the unfixed source
+        uses: ./.github/actions/setup-apple-runner-build
+        with:
+          derived-path: ${{ github.workspace }}/.tmp/derived-base
+          cache-key-prefix: proof-base
+          gate: swift-runner-ios
+          xcuitest-platform: ios
+          xcuitest-destination: generic/platform=iOS Simulator
+      - id: sim
+        uses: ./.github/actions/boot-ios-test-simulator
+        with:
+          runtime-version: ${{ env.IOS_RUNTIME_VERSION }}
+          boot-timeout-seconds: '600'
+      - name: Run the new tests on both sources
+        env:
+          UDID: ${{ steps.sim.outputs.simulator-udid }}
+        run: |
+          set -uo pipefail
+          mkdir -p .tmp/proof
+          xcodebuild -version
+          T=AgentDeviceRunnerUITests/RunnerTests
+          for source in base fix; do
+            XCTESTRUN="$(find ".tmp/derived-$source/Build/Products" -maxdepth 1 -name '*.xctestrun' -print -quit)"
+            test -n "$XCTESTRUN" || exit 1
+            xcodebuild test-without-building -xctestrun "$XCTESTRUN" \
+              -destination "platform=iOS Simulator,id=$UDID" -test-iterations 5 \
+              "-only-testing:$T/testAppendReportsUnconfirmedWhenAutoSubmitClearsTheField" \
+              "-only-testing:$T/testAppendWithSubmitKeyReportsUnconfirmedWhenPrefilledFieldClearsToPlaceholder" \
+              "-only-testing:$T/testAppendRepairsNonemptyDroppedCharacterReadBack" \
+              -resultBundlePath ".tmp/proof/$source.xcresult" > ".tmp/proof/$source.log" 2>&1
+            echo "$?" > ".tmp/proof/$source.exit"
+          done
+      - name: Verdict
+        run: |
+          set -uo pipefail
+          for source in base fix; do
+            echo "===== $source, xcodebuild exit $(cat .tmp/proof/$source.exit)"
+            grep -E "error: |REPAIR_TEXT_ENTRY|Test Case .*(passed|failed|skipped)|Executed .* tests" ".tmp/proof/$source.log" | sed 's#/Users/runner/.*UnitTests/##'
+          done
+          test "$(cat .tmp/proof/base.exit)" != 0 || { echo "The unfixed source passed: the tests prove nothing"; exit 1; }
+          test "$(cat .tmp/proof/fix.exit)" = 0 || exit 1
+          test "$(grep -cE "Test Case .* passed" .tmp/proof/fix.log)" = 15
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: red-green
+          include-hidden-files: true
+          path: .tmp/proof
+
+  suite:
+    name: ${{ matrix.source }} / suite
+    needs: red-green
     runs-on: macos-26
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         source: [base, fix]
-        tests: [new, suite]
+        tests: [suite]
     env:
       BASE_SHA: 9394a5f2dff4373b575cf5d301182ff2108c49cf
       IOS_RUNTIME_VERSION: '26.2'
