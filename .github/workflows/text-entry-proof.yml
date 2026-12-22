@@ -1,4 +1,4 @@
-# Temporary, fork only: repeats six existing tests on the base and on the fix, to tell a flaky test from a regression.
+# Temporary, fork only: the repo's own pre-PR validation for the fix commit of callstack/agent-device#5792.
 name: Text entry proof
 
 on:
@@ -9,69 +9,27 @@ permissions:
   contents: read
 
 jobs:
-  text-tests:
-    name: six tests x5 / ${{ matrix.source }} ${{ matrix.shard }}
-    runs-on: macos-26-intel
+  affected:
+    name: check:affected on the fix commit
+    runs-on: ubuntu-latest
     timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        source: [base, fix]
-        shard: [1, 2]
     env:
       BASE_SHA: 9394a5f2dff4373b575cf5d301182ff2108c49cf
-      IOS_RUNTIME_VERSION: '26.2'
-      AGENT_DEVICE_XCUITEST_ARCHS: x86_64
-      AGENT_DEVICE_XCUITEST_INCLUDE_UNIT_TESTS: '1'
-      SRC: apple/runner/AgentDeviceRunner/AgentDeviceRunnerUITests
+      HEAD_SHA: f8487a696bf2c56f5bbad4d954f5d2024f07592e
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0
-      - name: Go back to the base source, app and tests
-        if: matrix.source == 'base'
-        run: git checkout "$BASE_SHA" -- apple/runner
-      - uses: ./.github/actions/setup-node-pnpm
-      - uses: ./.github/actions/setup-apple-runner-build
-        with:
-          derived-path: ${{ github.workspace }}/.tmp/derived
-          cache-key-prefix: proof-text-${{ matrix.source }}
-          gate: swift-runner-ios
-          xcuitest-platform: ios
-          xcuitest-destination: generic/platform=iOS Simulator
-      - id: sim
-        uses: ./.github/actions/boot-ios-test-simulator
-        with:
-          runtime-version: ${{ env.IOS_RUNTIME_VERSION }}
-          boot-timeout-seconds: '600'
-      - name: Repeat the tests that failed in one of the two full runs
-        env:
-          UDID: ${{ steps.sim.outputs.simulator-udid }}
+          ref: f8487a696bf2c56f5bbad4d954f5d2024f07592e
+      - name: Point origin/main at the project's main, not the fork's stale copy
         run: |
-          set +e
-          mkdir -p .tmp/proof
-          XCTESTRUN="$(find .tmp/derived/Build/Products -maxdepth 1 -name '*.xctestrun' -print -quit)"
-          test -n "$XCTESTRUN" || exit 1
-          ARGS=()
-          for name in \
-            testCoordinateFillOnADenseTextScreenTypesIntoTheFieldAtItsPoint \
-            testFillAtAPointAPopoverCoversTypesIntoThePopoverFieldNotTheFieldUnderIt \
-            testRefillOfAMaskedFieldClearsTextThatReadsLikeItsBulletPlaceholder \
-            testFillIntoDigitCountFieldReportsUnconfirmedEvidence \
-            testFillIntoTemplateCurrencyFieldReportsUnconfirmedWithoutRetyping \
-            testPacedReplacementReportsPartialEntryWhenTheFirstCharacterResignsFocus; do
-            ARGS+=("-only-testing:AgentDeviceRunnerUITests/RunnerTests/$name")
-          done
-          echo "selected ${#ARGS[@]} tests"
-          xcodebuild test-without-building -xctestrun "$XCTESTRUN" \
-            -destination "platform=iOS Simulator,id=$UDID" "${ARGS[@]}" -test-iterations 5 \
-            -resultBundlePath .tmp/proof/text.xcresult > .tmp/proof/text.log 2>&1
-          RC=$?
-          grep -E "error: |Test Case .*(passed|failed|skipped)|Executed .* tests" .tmp/proof/text.log | sed 's#/Users/runner/.*UnitTests/##'
-          exit $RC
+          git fetch https://github.com/callstack/agent-device.git +refs/heads/main:refs/remotes/origin/main
+          test "$(git merge-base origin/main HEAD)" = "$BASE_SHA"
+      - uses: ./.github/actions/setup-node-pnpm
+      - run: pnpm check:affected --run --base "$BASE_SHA" --head "$HEAD_SHA"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
-          name: repeat-${{ matrix.source }}-${{ matrix.shard }}
+          name: check-affected
           include-hidden-files: true
-          path: .tmp/proof/*.log
+          path: .tmp/validation
