@@ -1,4 +1,4 @@
-# Temporary, fork only: three existing fill tests on the base and on the fix, alternating on one simulator.
+# Temporary, fork only: the checks that check:affected did not reach, and the one unit test it stopped on, on the base.
 name: Text entry proof
 
 on:
@@ -9,75 +9,32 @@ permissions:
   contents: read
 
 jobs:
-  alternate:
-    name: base and fix on one simulator / ${{ matrix.shard }}
-    runs-on: macos-26-intel
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3]
-    env:
-      BASE_SHA: 9394a5f2dff4373b575cf5d301182ff2108c49cf
-      IOS_RUNTIME_VERSION: '26.2'
-      AGENT_DEVICE_XCUITEST_ARCHS: x86_64
-      AGENT_DEVICE_XCUITEST_INCLUDE_UNIT_TESTS: '1'
+  rest:
+    name: remaining checks on the fix commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0
+          ref: 867eb2bf696059ea5a8708e5dc868e463d1b235f
       - uses: ./.github/actions/setup-node-pnpm
-      - name: Build the fix
-        uses: ./.github/actions/setup-apple-runner-build
-        with:
-          derived-path: ${{ github.workspace }}/.tmp/derived-fix
-          cache-key-prefix: proof-alt-fix
-          gate: swift-runner-ios
-          xcuitest-platform: ios
-          xcuitest-destination: generic/platform=iOS Simulator
-      - name: Go back to the base source, app and tests
-        run: |
-          git checkout "$BASE_SHA" -- apple/runner
-          git diff --quiet "$BASE_SHA" -- apple/runner
-      - name: Build the base
-        uses: ./.github/actions/setup-apple-runner-build
-        with:
-          derived-path: ${{ github.workspace }}/.tmp/derived-base
-          cache-key-prefix: proof-alt-base
-          gate: swift-runner-ios
-          xcuitest-platform: ios
-          xcuitest-destination: generic/platform=iOS Simulator
-      - id: sim
-        uses: ./.github/actions/boot-ios-test-simulator
-        with:
-          runtime-version: ${{ env.IOS_RUNTIME_VERSION }}
-          boot-timeout-seconds: '600'
-      - name: Alternate the two builds
-        env:
-          UDID: ${{ steps.sim.outputs.simulator-udid }}
-        run: |
-          set +e
-          mkdir -p .tmp/proof
-          T=AgentDeviceRunnerUITests/RunnerTests
-          for round in 1 2 3; do
-            for source in base fix; do
-              XCTESTRUN="$(find ".tmp/derived-$source/Build/Products" -maxdepth 1 -name '*.xctestrun' -print -quit)"
-              test -n "$XCTESTRUN" || exit 1
-              LOG=".tmp/proof/$source-$round.log"
-              xcodebuild test-without-building -xctestrun "$XCTESTRUN" \
-                -destination "platform=iOS Simulator,id=$UDID" -test-iterations 2 \
-                "-only-testing:$T/testRefillOfAMaskedFieldClearsTextThatReadsLikeItsBulletPlaceholder" \
-                "-only-testing:$T/testCoordinateFillOnADenseTextScreenTypesIntoTheFieldAtItsPoint" \
-                "-only-testing:$T/testFillAtAPointAPopoverCoversTypesIntoThePopoverFieldNotTheFieldUnderIt" \
-                > "$LOG" 2>&1
-              echo "===== $source round $round, exit $?"
-              grep -E "error: |TEXT_ENTRY_CLEAR|Test Case .*(passed|failed|skipped)|Executed .* tests" "$LOG" | cut -c1-300
-            done
-          done
-          exit 0
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - run: pnpm check:command-docs
+      - run: pnpm check:doc-links
         if: always()
+      - run: pnpm check:doc-prose
+        if: always()
+      - run: pnpm check:xctest-selection
+        if: always()
+      - run: pnpm check:packaged-runner-swift
+        if: always()
+  upload-test-base:
+    name: upload deadline test on the base
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          name: alternate-${{ matrix.shard }}
-          include-hidden-files: true
-          path: .tmp/proof/*.log
+          ref: 9394a5f2dff4373b575cf5d301182ff2108c49cf
+      - uses: ./.github/actions/setup-node-pnpm
+      - run: pnpm exec vitest run --project unit-core packages/daemon/src/server/__tests__/upload-http-deadline.test.ts
